@@ -1,0 +1,140 @@
+name: ROBLOX AI STUDIO - Cloud Render
+
+"on":
+  push:
+    paths:
+      - "*.zip"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Blender and FFmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y blender ffmpeg unzip
+
+      - name: Extract uploaded ZIP packages
+        shell: bash
+        run: |
+          mkdir -p _render_input
+          found=0
+          while IFS= read -r -d '' file; do
+            echo "Extracting: $file"
+            unzip -o "$file" -d _render_input
+            found=1
+          done < <(find . -maxdepth 1 -type f -name "*.zip" -print0)
+
+          if [ "$found" -eq 0 ]; then
+            echo "ERROR: Upload the render-kit ZIP to the repository root."
+            exit 1
+          fi
+
+      - name: Locate renderer and story
+        shell: bash
+        run: |
+          SCRIPT=$(find _render_input -type f -name "render_story.py" -print -quit)
+          if [ -z "$SCRIPT" ]; then
+            echo "ERROR: render_story.py was not found in the uploaded ZIP."
+            exit 1
+          fi
+
+          RENDER_DIR=$(dirname "$SCRIPT")
+          if [ ! -f "$RENDER_DIR/story.json" ]; then
+            echo "ERROR: story.json must be beside render_story.py."
+            exit 1
+          fi
+
+          echo "RENDER_DIR=$RENDER_DIR" >> "$GITHUB_ENV"
+          echo "Found renderer: $SCRIPT"
+          echo "Found story: $RENDER_DIR/story.json"
+
+      - name: Patch Blender 5 video output to image frames
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+
+          root = Path(os.environ["RENDER_DIR"])
+          script = root / "render_story.py"
+          source = script.read_text(encoding="utf-8")
+
+          source, format_count = re.subn(
+              r"""scene\.render\.image_settings\.file_format\s*=\s*["']FFMPEG["']""",
+              'scene.render.image_settings.file_format = "PNG"',
+              source
+          )
+          if format_count == 0:
+              raise SystemExit(
+                  "Could not find the renderer's FFMPEG image-format assignment; "
+                  "the render-kit script may have changed."
+              )
+
+          source, path_count = re.subn(
+              r"""scene\.render\.filepath\s*=\s*OUTPUT_PATH""",
+              'scene.render.filepath = os.path.join(ROOT, "frames", "frame_")',
+              source
+          )
+          if path_count == 0:
+              raise SystemExit(
+                  "Could not find scene.render.filepath = OUTPUT_PATH; "
+                  "cannot safely redirect Blender output."
+              )
+
+          script.write_text(source, encoding="utf-8")
+          (root / "frames").mkdir(exist_ok=True)
+          print(f"Patched {format_count} video-format assignment(s).")
+          print(f"Patched {path_count} output-path assignment(s).")
+          PY
+
+      - name: Render PNG frames with Blender
+        shell: bash
+        run: |
+          cd "$RENDER_DIR"
+          blender -b -t 2 --python render_story.py
+
+      - name: Encode and verify MP4
+        shell: bash
+        run: |
+          cd "$RENDER_DIR"
+
+          FRAME_COUNT=$(find frames -maxdepth 1 -type f -name 'frame_*.png' | wc -l)
+          if [ "$FRAME_COUNT" -lt 1 ]; then
+            echo "ERROR: Blender completed without producing PNG frames."
+            exit 1
+          fi
+
+          echo "Encoding $FRAME_COUNT rendered frames..."
+          ffmpeg -y -framerate 24 -start_number 1 \
+            -i "frames/frame_%04d.png" \
+            -c:v libx264 -preset medium -crf 20 \
+            -pix_fmt yuv420p -movflags +faststart \
+            roblox-story.mp4
+
+          mkdir -p "$GITHUB_WORKSPACE/output"
+          cp roblox-story.mp4 "$GITHUB_WORKSPACE/output/roblox-story.mp4"
+
+          ffprobe -v error -show_entries format=duration,size \
+            -of default=noprint_wrappers=1 \
+            "$GITHUB_WORKSPACE/output/roblox-story.mp4"
+
+          test -s "$GITHUB_WORKSPACE/output/roblox-story.mp4"
+          echo "MP4 successfully created and verified."
+
+      - name: Upload finished video
+        uses: actions/upload-artifact@v4
+        with:
+          name: roblox-story-mp4
+          path: output/roblox-story.mp4
+          retention-days: 7
