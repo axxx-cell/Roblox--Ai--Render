@@ -18,11 +18,20 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Blender and FFmpeg
+      - name: Install Blender and graphics dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y blender ffmpeg unzip
-
+          sudo apt-get install -y \
+            blender \
+            ffmpeg \
+            unzip \
+            libegl1 \
+            libgl1 \
+            libgles2 \
+            libglx0 \
+            libxrender1 \
+            libxi6 \
+            libxfixes3
       - name: Extract uploaded ZIP packages
         shell: bash
         run: |
